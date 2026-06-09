@@ -91,10 +91,17 @@ fn control_loop(udp_out: &UdpSocket) {
 
         let result = solve_ik(&dh, &target_h, &q, &ik_config);
 
-        if result.converged {
-            q = result.q;
-        } else {
-            q = result.q;
+        q = result.q;
+
+        if result.singularity {
+            eprintln!(
+                "[CTL] ⚠ SINGULARITY cond={:.1} truncated={} pos_err={:.6} rot_err={:.6}",
+                result.condition_number, result.truncated_count,
+                result.position_error, result.orientation_error
+            );
+        }
+
+        if !result.converged && !result.singularity {
             eprintln!(
                 "[CTL] IK not converged: pos_err={:.6} rot_err={:.6} iter={}",
                 result.position_error, result.orientation_error, result.iterations
@@ -110,8 +117,9 @@ fn control_loop(udp_out: &UdpSocket) {
 
         if seq % 100 == 0 {
             println!(
-                "[CTL] seq={} converged={} pos_err={:.6} rot_err={:.6} q=[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}] hex={}",
-                seq, result.converged, result.position_error, result.orientation_error,
+                "[CTL] seq={} ok={} sing={} cond={:.1} trunc={} perr={:.6} rerr={:.6} q=[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}] hex={}",
+                seq, result.converged, result.singularity, result.condition_number,
+                result.truncated_count, result.position_error, result.orientation_error,
                 q[0], q[1], q[2], q[3], q[4], q[5], q[6], hex
             );
         }
@@ -135,6 +143,7 @@ fn main() {
     println!("==============================================");
     println!("  ROV 7-DOF Kinematics Control Service");
     println!("  Control rate : {} Hz", CONTROL_HZ);
+    println!("  IK solver    : SVD Truncation + Null-Space");
     println!("  CMD listen   : {}", UDP_BIND);
     println!("  Motor target : {}", UDP_TARGET);
     println!("==============================================");
