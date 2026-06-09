@@ -4,17 +4,20 @@ mod jacobian;
 mod ik;
 mod pose;
 mod packet;
+mod hydro;
 
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use dh::{rov_7dof_dh, JOINT_COUNT};
+use hydro::{rov_link_hydro_params, rov_motor_params, compute_hydro_compensation, SEAWATER_DENSITY};
 use ik::{solve_ik, IkConfig};
-use packet::{encode_joint_packet, to_hex_string};
+use packet::{encode_joint_ff_packet, to_hex_string};
 use pose::TargetPose;
 
 const CONTROL_HZ: u64 = 100;
 const CONTROL_PERIOD_US: u64 = 1_000_000 / CONTROL_HZ;
+const DT: f64 = 1.0 / CONTROL_HZ as f64;
 const UDP_BIND: &str = "0.0.0.0:9820";
 const UDP_TARGET: &str = "192.168.1.100:7788";
 
@@ -77,9 +80,17 @@ fn command_listener(socket: &UdpSocket) {
 
 fn control_loop(udp_out: &UdpSocket) {
     let dh = rov_7dof_dh();
+    let hydro_params = rov_link_hydro_params();
+    let motor_params = rov_motor_params();
     let ik_config = IkConfig::default();
+
     let mut q: [f64; JOINT_COUNT] = [0.0; JOINT_COUNT];
+    let mut q_prev: [f64; JOINT_COUNT] = [0.0; JOINT_COUNT];
+    let mut dq: [f64; JOINT_COUNT] = [0.0; JOINT_COUNT];
+    let mut dq_prev: [f64; JOINT_COUNT] = [0.0; JOINT_COUNT];
+    let mut ddq: [f64; JOINT_COUNT] = [0.0; JOINT_COUNT];
     let mut seq: u32 = 0;
+    let mut first_tick = true;
 
     let period = Duration::from_micros(CONTROL_PERIOD_US);
 
@@ -90,12 +101,27 @@ fn control_loop(udp_out: &UdpSocket) {
         let target_h = target.to_homogeneous();
 
         let result = solve_ik(&dh, &target_h, &q, &ik_config);
-
         q = result.q;
+
+        if !first_tick {
+            for i in 0..JOINT_COUNT {
+                dq[i] = (q[i] - q_prev[i]) / DT;
+                ddq[i] = (dq[i] - dq_prev[i]) / DT;
+            }
+        } else {
+            first_tick = false;
+            dq = [0.0; JOINT_COUNT];
+            ddq = [0.0; JOINT_COUNT];
+        }
+
+        let hydro = compute_hydro_compensation(
+            &dh, &q, &dq, &ddq,
+            &hydro_params, &motor_params, SEAWATER_DENSITY,
+        );
 
         if result.singularity {
             eprintln!(
-                "[CTL] ⚠ SINGULARITY cond={:.1} truncated={} pos_err={:.6} rot_err={:.6}",
+                "[CTL] SINGULARITY cond={:.1} truncated={} pos_err={:.6} rot_err={:.6}",
                 result.condition_number, result.truncated_count,
                 result.position_error, result.orientation_error
             );
@@ -108,7 +134,7 @@ fn control_loop(udp_out: &UdpSocket) {
             );
         }
 
-        let packet = encode_joint_packet(&q, seq);
+        let packet = encode_joint_ff_packet(&q, &hydro.feedforward_currents, seq);
         let hex = to_hex_string(&packet);
 
         if let Err(e) = udp_out.send_to(packet.as_slice(), UDP_TARGET) {
@@ -116,14 +142,19 @@ fn control_loop(udp_out: &UdpSocket) {
         }
 
         if seq % 100 == 0 {
+            let max_ff = hydro.feedforward_currents.iter()
+                .map(|c| c.abs())
+                .fold(0.0_f64, f64::max);
             println!(
-                "[CTL] seq={} ok={} sing={} cond={:.1} trunc={} perr={:.6} rerr={:.6} q=[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}] hex={}",
+                "[CTL] seq={} ok={} sing={} cond={:.1} perr={:.6} rerr={:.6} ff_max={:.3}A q=[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}] hex={}",
                 seq, result.converged, result.singularity, result.condition_number,
-                result.truncated_count, result.position_error, result.orientation_error,
+                result.position_error, result.orientation_error, max_ff,
                 q[0], q[1], q[2], q[3], q[4], q[5], q[6], hex
             );
         }
 
+        q_prev = q;
+        dq_prev = dq;
         seq = seq.wrapping_add(1);
 
         let elapsed = tick_start.elapsed();
@@ -144,6 +175,8 @@ fn main() {
     println!("  ROV 7-DOF Kinematics Control Service");
     println!("  Control rate : {} Hz", CONTROL_HZ);
     println!("  IK solver    : SVD Truncation + Null-Space");
+    println!("  Hydro        : Morison Drag+AddedMass FF");
+    println!("  Seawater rho : {} kg/m3", SEAWATER_DENSITY);
     println!("  CMD listen   : {}", UDP_BIND);
     println!("  Motor target : {}", UDP_TARGET);
     println!("==============================================");
