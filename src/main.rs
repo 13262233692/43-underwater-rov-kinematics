@@ -1,0 +1,162 @@
+mod dh;
+mod fk;
+mod jacobian;
+mod ik;
+mod pose;
+mod packet;
+
+use std::net::UdpSocket;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+use dh::{rov_7dof_dh, JOINT_COUNT};
+use ik::{solve_ik, IkConfig};
+use packet::{encode_joint_packet, to_hex_string};
+use pose::TargetPose;
+
+const CONTROL_HZ: u64 = 100;
+const CONTROL_PERIOD_US: u64 = 1_000_000 / CONTROL_HZ;
+const UDP_BIND: &str = "0.0.0.0:9820";
+const UDP_TARGET: &str = "192.168.1.100:7788";
+
+static TARGET_X: AtomicI32 = AtomicI32::new(0);
+static TARGET_Y: AtomicI32 = AtomicI32::new(0);
+static TARGET_Z: AtomicI32 = AtomicI32::new(0);
+static TARGET_QX: AtomicI32 = AtomicI32::new(0);
+static TARGET_QY: AtomicI32 = AtomicI32::new(0);
+static TARGET_QZ: AtomicI32 = AtomicI32::new(0);
+static TARGET_QW: AtomicI32 = AtomicI32::new(0);
+
+const IQ_SCALE: f64 = 1_000_000.0;
+
+fn f64_to_iq(v: f64) -> i32 {
+    (v * IQ_SCALE).round() as i32
+}
+
+fn iq_to_f64(v: i32) -> f64 {
+    v as f64 / IQ_SCALE
+}
+
+fn set_target(pose: &TargetPose) {
+    TARGET_X.store(f64_to_iq(pose.x), Ordering::Relaxed);
+    TARGET_Y.store(f64_to_iq(pose.y), Ordering::Relaxed);
+    TARGET_Z.store(f64_to_iq(pose.z), Ordering::Relaxed);
+    TARGET_QX.store(f64_to_iq(pose.qx), Ordering::Relaxed);
+    TARGET_QY.store(f64_to_iq(pose.qy), Ordering::Relaxed);
+    TARGET_QZ.store(f64_to_iq(pose.qz), Ordering::Relaxed);
+    TARGET_QW.store(f64_to_iq(pose.qw), Ordering::Relaxed);
+}
+
+fn get_target() -> TargetPose {
+    TargetPose {
+        x:  iq_to_f64(TARGET_X.load(Ordering::Relaxed)),
+        y:  iq_to_f64(TARGET_Y.load(Ordering::Relaxed)),
+        z:  iq_to_f64(TARGET_Z.load(Ordering::Relaxed)),
+        qx: iq_to_f64(TARGET_QX.load(Ordering::Relaxed)),
+        qy: iq_to_f64(TARGET_QY.load(Ordering::Relaxed)),
+        qz: iq_to_f64(TARGET_QZ.load(Ordering::Relaxed)),
+        qw: iq_to_f64(TARGET_QW.load(Ordering::Relaxed)),
+    }
+}
+
+fn command_listener(socket: &UdpSocket) {
+    let mut buf = [0u8; 256];
+    loop {
+        match socket.recv_from(&mut buf) {
+            Ok((len, _src)) => {
+                if let Ok(pose) = serde_json::from_slice::<TargetPose>(&buf[..len]) {
+                    set_target(&pose);
+                }
+            }
+            Err(e) => {
+                eprintln!("[CMD-RX] recv error: {}", e);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+fn control_loop(udp_out: &UdpSocket) {
+    let dh = rov_7dof_dh();
+    let ik_config = IkConfig::default();
+    let mut q: [f64; JOINT_COUNT] = [0.0; JOINT_COUNT];
+    let mut seq: u32 = 0;
+
+    let period = Duration::from_micros(CONTROL_PERIOD_US);
+
+    loop {
+        let tick_start = Instant::now();
+
+        let target = get_target();
+        let target_h = target.to_homogeneous();
+
+        let result = solve_ik(&dh, &target_h, &q, &ik_config);
+
+        if result.converged {
+            q = result.q;
+        } else {
+            q = result.q;
+            eprintln!(
+                "[CTL] IK not converged: pos_err={:.6} rot_err={:.6} iter={}",
+                result.position_error, result.orientation_error, result.iterations
+            );
+        }
+
+        let packet = encode_joint_packet(&q, seq);
+        let hex = to_hex_string(&packet);
+
+        if let Err(e) = udp_out.send_to(packet.as_slice(), UDP_TARGET) {
+            eprintln!("[CTL] UDP send error: {}", e);
+        }
+
+        if seq % 100 == 0 {
+            println!(
+                "[CTL] seq={} converged={} pos_err={:.6} rot_err={:.6} q=[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}] hex={}",
+                seq, result.converged, result.position_error, result.orientation_error,
+                q[0], q[1], q[2], q[3], q[4], q[5], q[6], hex
+            );
+        }
+
+        seq = seq.wrapping_add(1);
+
+        let elapsed = tick_start.elapsed();
+        if elapsed < period {
+            std::thread::sleep(period - elapsed);
+        } else {
+            eprintln!(
+                "[CTL] OVERRUN: cycle took {}us > {}us",
+                elapsed.as_micros(),
+                period.as_micros()
+            );
+        }
+    }
+}
+
+fn main() {
+    println!("==============================================");
+    println!("  ROV 7-DOF Kinematics Control Service");
+    println!("  Control rate : {} Hz", CONTROL_HZ);
+    println!("  CMD listen   : {}", UDP_BIND);
+    println!("  Motor target : {}", UDP_TARGET);
+    println!("==============================================");
+
+    let cmd_socket = UdpSocket::bind(UDP_BIND)
+        .expect("Failed to bind command UDP socket");
+    cmd_socket.set_nonblocking(true).ok();
+
+    let ctl_socket = UdpSocket::bind("0.0.0.0:0")
+        .expect("Failed to bind control UDP socket");
+
+    let cmd_sock_clone = cmd_socket.try_clone()
+        .expect("Failed to clone command socket");
+
+    let cmd_thread = std::thread::Builder::new()
+        .name("cmd-listener".into())
+        .spawn(move || {
+            command_listener(&cmd_sock_clone);
+        })
+        .expect("Failed to spawn command listener thread");
+
+    control_loop(&ctl_socket);
+
+    let _ = cmd_thread.join();
+}
